@@ -1192,7 +1192,7 @@ function switchTab(name, btn) {
   const _mgrPos = document.getElementById("btnMgrAdminPos");
   if (_mgrPos) {
     const isMgr = !!(waiterState && waiterState.user && waiterState.user.role === "vadybininkas");
-    _mgrPos.style.display = (isMgr && name === "pos") ? "inline-flex" : "none";
+    _mgrPos.style.display = (!_isStoreMode && isMgr && name === "pos") ? "inline-flex" : "none";
   }
   if (name === "kds") loadKDS();
 }
@@ -2923,6 +2923,7 @@ async function pinSubmit() {
     _setAuthUiLocked(false);
     document.getElementById("lockCornerRow").style.display = "flex";
     await loadTablesState(false);
+    if (_isStoreMode) applyStoreMode(true);
     const rawNm = (res.user && res.user.vardas) || (waiterState && waiterState.user && waiterState.user.vardas) || "Prisijungta";
     const nm = (res.user && res.user.role === "vadybininkas" && rawNm === "Vadybininkas") ? "Administratorius" : rawNm;
     toast(`👋 Prisijungė: ${nm}`);
