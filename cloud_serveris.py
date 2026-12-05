@@ -13,8 +13,10 @@ import hashlib
 import json
 import os
 import queue
+import sqlite3
 import threading
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List
@@ -31,7 +33,10 @@ def _lt_now() -> datetime:
     return datetime.now(_LT_TZ).replace(tzinfo=None)
 
 PORT = int(os.environ.get("PORT", os.environ.get("CLOUD_PORT", "10000")))
-DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_data.json")
+DB_FILE = os.environ.get("CLOUD_DB_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_data.db"))
+MAX_CLOUD_ORDERS = int(os.environ.get("CLOUD_MAX_ORDERS", "5000"))
+TURSO_URL = os.environ.get("TURSO_URL", os.environ.get("TURSO_DATABASE_URL", "")).strip()
+TURSO_TOKEN = os.environ.get("TURSO_TOKEN", os.environ.get("TURSO_AUTH_TOKEN", "")).strip()
 API_KEY_REQUIRED = os.environ.get("CLOUD_API_KEY", "").strip()
 
 _LOCK = threading.RLock()
@@ -51,21 +56,132 @@ DEFAULT_MENU = [
 ]
 
 
-def _load_state() -> Dict:
-    if os.path.exists(DATA_FILE):
+def _turso_exec(statements: List[tuple]) -> list:
+    """Siunčia SQL užklausas į Turso (libSQL HTTP API), jei sukonfigūruoti TURSO_URL ir TURSO_TOKEN."""
+    if not (TURSO_URL and TURSO_TOKEN):
+        return []
+    url = TURSO_URL.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
+    reqs = []
+    for sql, params in statements:
+        args = []
+        for p in (params or ()):
+            if p is None:
+                args.append({"type": "null"})
+            elif isinstance(p, int):
+                args.append({"type": "integer", "value": str(p)})
+            elif isinstance(p, float):
+                args.append({"type": "float", "value": p})
+            else:
+                args.append({"type": "text", "value": str(p)})
+        reqs.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
+    reqs.append({"type": "close"})
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"requests": reqs}, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    out = []
+    for res in (data.get("results") or []):
+        if res.get("type") == "ok" and "response" in res:
+            r = res["response"].get("result", {})
+            rows = []
+            for row in (r.get("rows") or []):
+                rows.append([cell.get("value") if isinstance(cell, dict) else cell for cell in row])
+            out.append(rows)
+    return out
+
+
+def _init_sql_schema() -> None:
+    stmts = [
+        ("CREATE TABLE IF NOT EXISTS cloud_orders (ev_id INTEGER PRIMARY KEY, created_at TEXT, payload TEXT NOT NULL)", ()),
+        ("CREATE TABLE IF NOT EXISTS cloud_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)", ()),
+    ]
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        for sql, _ in stmts:
+            conn.execute(sql)
+        conn.commit()
+    finally:
+        conn.close()
+    if TURSO_URL and TURSO_TOKEN:
         try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                if isinstance(d, dict):
-                    d.setdefault("orders", [])
-                    d.setdefault("next_id", 1)
-                    d.setdefault("menu", DEFAULT_MENU)
-                    d.setdefault("sandelis", [])
-                    d.setdefault("tinklas", {})
-                    return d
-        except Exception:
-            pass
-    return {"orders": [], "next_id": 1, "menu": list(DEFAULT_MENU), "sandelis": [], "tinklas": {}}
+            _turso_exec(stmts)
+        except Exception as e:
+            print(f"[Cloud SQL] Turso init įspėjimas: {e}")
+
+
+def _load_state() -> Dict:
+    _init_sql_schema()
+    orders: List[dict] = []
+    kv: Dict[str, object] = {}
+    loaded_remote = False
+
+    if TURSO_URL and TURSO_TOKEN:
+        try:
+            res = _turso_exec([
+                (f"SELECT ev_id, payload FROM cloud_orders ORDER BY ev_id DESC LIMIT {MAX_CLOUD_ORDERS}", ()),
+                ("SELECT key, value FROM cloud_kv", ()),
+            ])
+            if len(res) >= 2:
+                for ev_raw, pay_raw in reversed(res[0]):
+                    try:
+                        obj = json.loads(pay_raw)
+                        if isinstance(obj, dict):
+                            obj.setdefault("_ev_id", int(ev_raw))
+                            orders.append(obj)
+                    except Exception:
+                        pass
+                for k, v in res[1]:
+                    try:
+                        kv[str(k)] = json.loads(v)
+                    except Exception:
+                        pass
+                loaded_remote = True
+        except Exception as e:
+            print(f"[Cloud SQL] Turso load įspėjimas (naudojamas SQLite): {e}")
+
+    if not loaded_remote:
+        conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        try:
+            rows = conn.execute(
+                f"SELECT ev_id, payload FROM cloud_orders ORDER BY ev_id DESC LIMIT {MAX_CLOUD_ORDERS}"
+            ).fetchall()
+            for ev_raw, pay_raw in reversed(rows):
+                try:
+                    obj = json.loads(pay_raw)
+                    if isinstance(obj, dict):
+                        obj.setdefault("_ev_id", int(ev_raw))
+                        orders.append(obj)
+                except Exception:
+                    pass
+            for k, v in conn.execute("SELECT key, value FROM cloud_kv").fetchall():
+                try:
+                    kv[str(k)] = json.loads(v)
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+
+    next_id = int(kv.get("next_id") or 1)
+    if orders:
+        max_ev = max(int(o.get("_ev_id") or 0) for o in orders)
+        if next_id <= max_ev:
+            next_id = max_ev + 1
+
+    state: Dict = {
+        "orders": orders[-MAX_CLOUD_ORDERS:],
+        "next_id": next_id,
+        "menu": kv.get("menu") if isinstance(kv.get("menu"), list) else list(DEFAULT_MENU),
+        "sandelis": kv.get("sandelis") if isinstance(kv.get("sandelis"), list) else [],
+        "tinklas": kv.get("tinklas") if isinstance(kv.get("tinklas"), dict) else {},
+    }
+    if isinstance(kv.get("service"), dict):
+        state["service"] = kv["service"]
+    return state
 
 
 def _tinklas_key_hash(raw_key: str) -> str:
@@ -74,12 +190,54 @@ def _tinklas_key_hash(raw_key: str) -> str:
 
 def _save_state(state: Dict) -> None:
     try:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.replace(tmp, DATA_FILE)
-    except Exception:
-        pass
+        orders = list(state.get("orders") or [])[-MAX_CLOUD_ORDERS:]
+        kv_pairs = [
+            ("next_id", json.dumps(int(state.get("next_id", 1)))),
+            ("menu", json.dumps(state.get("menu") or [], ensure_ascii=False)),
+            ("sandelis", json.dumps(state.get("sandelis") or [], ensure_ascii=False)),
+            ("tinklas", json.dumps(state.get("tinklas") or {}, ensure_ascii=False)),
+        ]
+        if isinstance(state.get("service"), dict):
+            kv_pairs.append(("service", json.dumps(state["service"], ensure_ascii=False)))
+
+        min_ev = min((int(o.get("_ev_id", 0)) for o in orders), default=0)
+
+        conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS cloud_orders (ev_id INTEGER PRIMARY KEY, created_at TEXT, payload TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS cloud_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            for k, v in kv_pairs:
+                conn.execute("INSERT OR REPLACE INTO cloud_kv (key, value) VALUES (?, ?)", (k, v))
+            for o in orders:
+                ev = int(o.get("_ev_id") or 0)
+                if ev > 0:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO cloud_orders (ev_id, created_at, payload) VALUES (?, ?, ?)",
+                        (ev, str(o.get("timestamp") or ""), json.dumps(o, ensure_ascii=False)),
+                    )
+            if min_ev > 0:
+                conn.execute("DELETE FROM cloud_orders WHERE ev_id < ?", (min_ev,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        if TURSO_URL and TURSO_TOKEN:
+            stmts = [("INSERT OR REPLACE INTO cloud_kv (key, value) VALUES (?, ?)", (k, v)) for k, v in kv_pairs]
+            for o in orders[-50:]:
+                ev = int(o.get("_ev_id") or 0)
+                if ev > 0:
+                    stmts.append((
+                        "INSERT OR IGNORE INTO cloud_orders (ev_id, created_at, payload) VALUES (?, ?, ?)",
+                        (ev, str(o.get("timestamp") or ""), json.dumps(o, ensure_ascii=False)),
+                    ))
+            if min_ev > 0:
+                stmts.append(("DELETE FROM cloud_orders WHERE ev_id < ?", (min_ev,)))
+            try:
+                _turso_exec(stmts)
+            except Exception as e:
+                print(f"[Cloud SQL] Turso save įspėjimas: {e}")
+    except Exception as e:
+        print(f"[Cloud SQL] Saugojimo klaida: {e}")
 
 
 _STATE = _load_state()
@@ -486,7 +644,11 @@ class CloudHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path in ("/health", "/api/status"):
-            self._send(200, json.dumps({"status": "online", "servisas": "Model MI Cloud Kasa"}).encode("utf-8"), "application/json; charset=utf-8")
+            self._send(200, json.dumps({
+                "status": "online",
+                "servisas": "Model MI Cloud Kasa",
+                "parduotuves_rezimas": bool(_STATE.get("parduotuves_rezimas", False)),
+            }).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if path == "/api/stream":
@@ -764,6 +926,8 @@ class CloudHandler(BaseHTTPRequestHandler):
                 })
             with _LOCK:
                 _STATE["sandelis"] = clean_sand
+                if isinstance(payload, dict) and "parduotuves_rezimas" in payload:
+                    _STATE["parduotuves_rezimas"] = bool(payload["parduotuves_rezimas"])
                 _save_state(_STATE)
             self._send(200, json.dumps({"sekme": True, "viso_prekiu": len(clean_sand)}).encode("utf-8"), "application/json; charset=utf-8")
             return
@@ -781,7 +945,7 @@ class CloudHandler(BaseHTTPRequestHandler):
                 ev_id = int(_STATE.get("next_id", 1)); _STATE["next_id"] = ev_id + 1
                 ak_pay = {"veiksmas": "akcija", "pavadinimas": pav, "nuolaida_proc": round(proc, 2), "timestamp": _lt_now().strftime("%Y-%m-%d %H:%M:%S")}
                 rec = dict(ak_pay); rec["_ev_id"] = ev_id
-                _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-300:]
+                _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-MAX_CLOUD_ORDERS:]
                 _save_state(_STATE)
             _broadcast_sse(ev_id, ak_pay)
             self._send(200, json.dumps({"sekme": True, "pavadinimas": pav, "nuolaida_proc": proc}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -813,7 +977,7 @@ class CloudHandler(BaseHTTPRequestHandler):
                 rec = dict(ev_pay)
                 rec["_ev_id"] = ev_id
                 _STATE["orders"].append(rec)
-                _STATE["orders"] = _STATE["orders"][-300:]
+                _STATE["orders"] = _STATE["orders"][-MAX_CLOUD_ORDERS:]
                 _save_state(_STATE)
             _broadcast_sse(ev_id, ev_pay)
             self._send(200, json.dumps({"sekme": True, "pavadinimas": pav, "nuolaida_proc": proc}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -827,7 +991,37 @@ class CloudHandler(BaseHTTPRequestHandler):
                 rec["_ev_id"] = ev_id
                 rec.setdefault("timestamp", _lt_now().strftime("%Y-%m-%d %H:%M:%S"))
                 _STATE["orders"].append(rec)
-                _STATE["orders"] = _STATE["orders"][-300:]
+                _STATE["orders"] = _STATE["orders"][-MAX_CLOUD_ORDERS:]
+                net_k = str(payload.get("tinklo_raktas") or "").strip()
+                pad_id = str(payload.get("padalinio_id") or "").strip()
+                if net_k and pad_id:
+                    kh = _tinklas_key_hash(net_k)
+                    grp = _STATE.setdefault("tinklas", {}).setdefault(kh, {})
+                    today_d = _lt_now().strftime("%Y-%m-%d")
+                    cur_b = grp.get(pad_id)
+                    if not isinstance(cur_b, dict) or str(cur_b.get("data") or "") != today_d:
+                        cur_b = {
+                            "padalinio_id": pad_id,
+                            "pavadinimas": str(payload.get("padalinio_pavadinimas") or pad_id).strip(),
+                            "data": today_d,
+                            "pajamos_su_pvm": 0.0,
+                            "pajamos_be_pvm": 0.0,
+                            "savikaina": 0.0,
+                            "uzsakymu_sk": 0,
+                        }
+                    if payload.get("padalinio_pavadinimas"):
+                        cur_b["pavadinimas"] = str(payload["padalinio_pavadinimas"]).strip()
+                    ord_sum = float(payload.get("suma") or 0.0)
+                    if str(payload.get("veiksmas") or "").lower() in ("grazinti", "atsaukti"):
+                        cur_b["pajamos_su_pvm"] = round(float(cur_b.get("pajamos_su_pvm", 0.0)) - ord_sum, 2)
+                    else:
+                        cur_b["pajamos_su_pvm"] = round(float(cur_b.get("pajamos_su_pvm", 0.0)) + ord_sum, 2)
+                        cur_b["uzsakymu_sk"] = int(cur_b.get("uzsakymu_sk", 0)) + 1
+                    cur_b["pajamos_be_pvm"] = round(float(cur_b["pajamos_su_pvm"]) / 1.21, 2)
+                    cur_b["gautas_pvm"] = round(float(cur_b["pajamos_su_pvm"]) - float(cur_b["pajamos_be_pvm"]), 2)
+                    cur_b["atnaujinta"] = _lt_now().strftime("%Y-%m-%d %H:%M:%S")
+                    cur_b["online"] = True
+                    grp[pad_id] = cur_b
                 _save_state(_STATE)
             _broadcast_sse(ev_id, payload)
             self._send(200, json.dumps({"sekme": True, "ev_id": ev_id, "zinute": "Priimta į Cloud"}).encode("utf-8"), "application/json; charset=utf-8")
@@ -1075,7 +1269,7 @@ class CloudHandler(BaseHTTPRequestHandler):
                         it["status"] = "sent"; it["sent_at"] = _lt_now().strftime("%H:%M:%S"); it["batch_id"] = cekio_nr
                     t["status"] = "uzimtas"
                     rec = dict(sse_pay); rec["_ev_id"] = ev_id; rec["timestamp"] = sse_pay["data"]
-                    _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-300:]
+                    _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-MAX_CLOUD_ORDERS:]
                     _save_state(_STATE)
                     _broadcast_sse(ev_id, sse_pay)
                     self._send(200, json.dumps({"zinute": f"Išsiųsta ({cekio_nr})", "stalas": _svc_serialize_table(t, smap)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -1102,7 +1296,7 @@ class CloudHandler(BaseHTTPRequestHandler):
                     ev_id = int(_STATE.get("next_id", 1)); _STATE["next_id"] = ev_id + 1
                     v_pay = {"veiksmas": "grazinti", "cekio_nr": it.get("batch_id") or f"T{t['nr']}", "pavadinimas": it["pavadinimas"], "kiekis": it["kiekis"], "priezastis": payload.get("priezastis", "")}
                     rec = dict(v_pay); rec["_ev_id"] = ev_id; rec["timestamp"] = _lt_now().strftime("%Y-%m-%d %H:%M:%S")
-                    _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-300:]
+                    _STATE["orders"].append(rec); _STATE["orders"] = _STATE["orders"][-MAX_CLOUD_ORDERS:]
                     _save_state(_STATE)
                     _broadcast_sse(ev_id, v_pay)
                     self._send(200, json.dumps({"zinute": "Pozicija anuliuota.", "stalas": _svc_serialize_table(t, smap)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
