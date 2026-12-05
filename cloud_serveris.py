@@ -908,6 +908,12 @@ class CloudHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/sandelis":
             raw_sand = payload.get("sandelis") if isinstance(payload, dict) else None
             if not isinstance(raw_sand, list):
+                if isinstance(payload, dict) and "parduotuves_rezimas" in payload:
+                    with _LOCK:
+                        _STATE["parduotuves_rezimas"] = bool(payload["parduotuves_rezimas"])
+                        _save_state(_STATE)
+                    self._send(200, json.dumps({"sekme": True, "parduotuves_rezimas": _STATE["parduotuves_rezimas"]}).encode("utf-8"), "application/json; charset=utf-8")
+                    return
                 self._send(400, b'{"klaida":"Reikalingas sandelio sarasas"}', "application/json")
                 return
             clean_sand = []
