@@ -693,6 +693,14 @@
       <span class="field-lbl">🔐 Tikros kasos API raktas (neprivaloma)</span>
       <input id="cfgExtPosKey" class="inp" placeholder="(neprivaloma)">
     </div>
+    <div>
+      <span class="field-lbl">📍 Taško pavadinimas / adresas (Model MI Tinklas)</span>
+      <input id="cfgBranchName" class="inp" placeholder="Pvz.: Taškas 1 (Akropolis)">
+    </div>
+    <div>
+      <span class="field-lbl">🏢 Tinklo raktas (bendras visiems 20+ taškų)</span>
+      <input id="cfgNetworkKey" class="inp" placeholder="Pvz.: ManoTinklas2026">
+    </div>
     <div id="diagBox" style="font-size:12px;color:var(--muted);background:rgba(255,255,255,0.04);padding:10px;border-radius:10px;">
       Paspauskite „Patikrinti“, kad matytumėte Cloud ir LAN būseną.
     </div>
@@ -1046,9 +1054,47 @@ async function checkEndpoint(baseUrl, ms=2500) {
   const t0 = performance.now();
   try {
     const r = await fetchTimeout(u + "/health", {headers: cfg.apiKey ? {"X-API-Key": cfg.apiKey} : {}}, ms);
-    return {ok: r.ok, ms: Math.round(performance.now() - t0)};
+    let storeMode = null;
+    if (r.ok) {
+      try {
+        const j = await r.clone().json();
+        if (typeof j.parduotuves_rezimas === "boolean") storeMode = j.parduotuves_rezimas;
+      } catch {}
+    }
+    return {ok: r.ok, ms: Math.round(performance.now() - t0), storeMode};
   } catch {
-    return {ok:false, ms: Math.round(performance.now() - t0)};
+    return {ok:false, ms: Math.round(performance.now() - t0), storeMode: null};
+  }
+}
+
+let _isStoreMode = localStorage.getItem("mi_store_mode") === "1";
+function applyStoreMode(isStore) {
+  _isStoreMode = !!isStore;
+  localStorage.setItem("mi_store_mode", _isStoreMode ? "1" : "0");
+  const tabBtns = document.querySelectorAll(".tabs .tab-btn");
+  tabBtns.forEach(b => {
+    const oc = b.getAttribute("onclick") || "";
+    if (oc.includes("'tables'") || oc.includes("'kds'")) {
+      b.style.display = _isStoreMode ? "none" : "";
+    }
+  });
+  const subDishes = document.getElementById("posSubDishes");
+  if (subDishes && subDishes.parentElement) {
+    subDishes.style.display = _isStoreMode ? "none" : "";
+    subDishes.parentElement.style.display = _isStoreMode ? "none" : "flex";
+  }
+  const mgrBtn = document.getElementById("btnMgrAdminPos");
+  if (mgrBtn && _isStoreMode) mgrBtn.style.display = "none";
+  if (_isStoreMode) {
+    if (posSubTab !== "products") setPosSubTab("products");
+    const activeV = document.querySelector(".view.active");
+    if (!activeV || activeV.id === "view-tables" || activeV.id === "view-kds") {
+      const posBtn = document.querySelector(".tab-btn[onclick*=\"'pos'\"]");
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      if (posBtn) posBtn.classList.add("active");
+      document.getElementById("view-pos")?.classList.add("active");
+    }
   }
 }
 
@@ -1056,14 +1102,20 @@ async function checkConnections(notify=false) {
   const prevCh = activeChannel;
   const pill = document.getElementById("statusPill");
   let ch = "off";
+  let detectedStore = null;
   if (cfg.mode !== "lan") {
     const c = await checkEndpoint(_effectiveCloudUrl(), 6000);
-    if (c.ok) ch = "cloud";
+    if (c.ok) { ch = "cloud"; if (c.storeMode !== null) detectedStore = c.storeMode; }
   }
   if (ch === "off" && cfg.mode !== "cloud") {
     const l = await checkEndpoint(cfg.lanUrl, 2000);
-    if (l.ok) ch = "lan";
+    if (l.ok) { ch = "lan"; if (l.storeMode !== null) detectedStore = l.storeMode; }
   }
+  if (detectedStore === null && cfg.mode !== "cloud") {
+    const l2 = await checkEndpoint(cfg.lanUrl, 1500);
+    if (l2.ok && l2.storeMode !== null) detectedStore = l2.storeMode;
+  }
+  if (detectedStore !== null) applyStoreMode(detectedStore);
   activeChannel = ch;
   pill.className = "status-pill " + (ch === "cloud" ? "cloud" : ch === "lan" ? "lan" : "off");
   const qTxt = offlineQueue.length ? ` • Eilėje: ${offlineQueue.length}` : "";
@@ -1086,6 +1138,20 @@ function _effectiveCloudUrl() {
 }
 
 async function postWithFailover(path, payload) {
+  if (path === "/api/uzsakymas" && payload && typeof payload === "object") {
+    if (cfg.networkKey && cfg.branchName) {
+      if (!cfg.branchId) {
+        cfg.branchId = "mob_" + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem("mi_app_cfg", JSON.stringify(cfg));
+      }
+      payload = {
+        ...payload,
+        tinklo_raktas: cfg.networkKey,
+        padalinio_id: cfg.branchId,
+        padalinio_pavadinimas: cfg.branchName,
+      };
+    }
+  }
   const order = cfg.mode === "cloud" ? ["cloud"] : cfg.mode === "lan" ? ["lan"] : ["cloud", "lan"];
   for (const ch of order) {
     const base = ch === "cloud" ? _effectiveCloudUrl() : cleanUrl(cfg.lanUrl);
@@ -1114,7 +1180,7 @@ async function flushQueue() {
 }
 
 function switchTab(name, btn) {
-  if (name !== "tables" && (!waiterPin || !waiterState)) {
+  if (!_isStoreMode && name !== "tables" && (!waiterPin || !waiterState)) {
     toast("🔐 Pirma prisijunkite PIN kodu!", true);
     name = "tables";
     btn = document.querySelector(".tab-btn");
@@ -1145,6 +1211,7 @@ async function setPosSubTab(tab) {
         const rs = await fetchTimeout(u + "/api/sandelis", {headers: cfg.apiKey ? {"X-API-Key": cfg.apiKey} : {}}, u === _effectiveCloudUrl() ? 12000 : 2500);
         if (rs.ok) {
           const jss = await rs.json();
+          if (typeof jss.parduotuves_rezimas === "boolean") applyStoreMode(jss.parduotuves_rezimas);
           if (Array.isArray(jss.sandelis) && jss.sandelis.length) {
             sandelisItems = jss.sandelis;
             localStorage.setItem("mi_app_sandelis", JSON.stringify(sandelisItems));
@@ -2435,9 +2502,11 @@ function closeReceiptModal() {
 async function syncRemoteData(notify=false) {
   if (!notify) return;
   const cloud = _effectiveCloudUrl(), lan = cleanUrl(cfg.lanUrl);
+  const orig = cleanUrl(location.origin);
   const urls = [];
-  if (cfg.mode !== "lan" && cloud) urls.push(cloud);
+  if (orig && !orig.includes("onrender.com")) urls.push(orig);
   if (cfg.mode !== "cloud" && lan && !urls.includes(lan)) urls.push(lan);
+  if (cfg.mode !== "lan" && cloud && !urls.includes(cloud)) urls.push(cloud);
   let gotMenu = false;
   let gotSandelis = false;
   for (const u of urls) {
@@ -2494,7 +2563,6 @@ async function syncRemoteData(notify=false) {
           localStorage.setItem("mi_app_menu", JSON.stringify(menu));
           gotMenu = true;
           localStorage.setItem("mi_menu_synced", "1");
-          document.querySelectorAll(".btn-sync-prog").forEach(b => b.style.display = "none");
         }
       }
       if (rs && rs.ok) {
@@ -2727,17 +2795,23 @@ function _openSettingsModalReal() {
   document.getElementById("cfgKey").value = cfg.apiKey || "";
   document.getElementById("cfgExtPosUrl").value = cfg.extPosUrl || "";
   document.getElementById("cfgExtPosKey").value = cfg.extPosKey || "";
+  document.getElementById("cfgBranchName").value = cfg.branchName || "";
+  document.getElementById("cfgNetworkKey").value = cfg.networkKey || "";
   document.getElementById("cfgModal").classList.add("open");
 }
 function closeSettings() { document.getElementById("cfgModal").classList.remove("open"); }
 function saveSettings() {
+  const prevId = (cfg && cfg.branchId) ? cfg.branchId : ("mob_" + Math.random().toString(36).slice(2, 10));
   cfg = {
     mode: document.getElementById("cfgMode").value,
     cloudUrl: cleanUrl(document.getElementById("cfgCloud").value),
     lanUrl: cleanUrl(document.getElementById("cfgLan").value),
     apiKey: document.getElementById("cfgKey").value.trim(),
     extPosUrl: cleanUrl(document.getElementById("cfgExtPosUrl").value),
-    extPosKey: document.getElementById("cfgExtPosKey").value.trim()
+    extPosKey: document.getElementById("cfgExtPosKey").value.trim(),
+    branchId: prevId,
+    branchName: document.getElementById("cfgBranchName").value.trim(),
+    networkKey: document.getElementById("cfgNetworkKey").value.trim()
   };
   localStorage.setItem("mi_app_cfg", JSON.stringify(cfg));
   closeSettings();
@@ -2754,6 +2828,7 @@ async function testDiag() {
                   `🏠 LAN: <b style="color:${l.ok?'#FFB300':'#FCA5A5'}">${l.ok ? 'VEIKIA ('+l.ms+' ms)' : 'NEPASIEKIAMAS'}</b>`;
 }
 
+if (_isStoreMode) applyStoreMode(true);
 renderMenu(); renderCart(); renderReceipts();
 checkConnections(false);
 syncRemoteData(false);
@@ -2886,6 +2961,16 @@ async function loadTablesState(notify=false) {
   if (!waiterPin) return;
   try {
     const js = await svcCall(`/api/stalai?pin=${encodeURIComponent(waiterPin)}`);
+    if (js && !js.work_hours) {
+      try { const savedWh = localStorage.getItem("mi_mgr_work_hours"); if (savedWh) js.work_hours = JSON.parse(savedWh); } catch {}
+    } else if (js && js.work_hours && svcLastChannel === "lan") {
+      try { localStorage.setItem("mi_mgr_work_hours", JSON.stringify(js.work_hours)); } catch {}
+    }
+    if (js && js.cash_rounding === undefined) {
+      try { const savedCr = localStorage.getItem("mi_mgr_cash_rounding"); if (savedCr !== null) js.cash_rounding = (savedCr === "1"); } catch {}
+    } else if (js && svcLastChannel === "lan") {
+      try { localStorage.setItem("mi_mgr_cash_rounding", js.cash_rounding ? "1" : "0"); } catch {}
+    }
     waiterState = js;
     _setAuthUiLocked(false);
     document.getElementById("pinGate").style.display = "none";
@@ -3675,29 +3760,40 @@ async function saveMgrSettings() {
     zona: r.querySelector(".mgr-tz").value.trim() || "Salė",
     padavejas_id: r.querySelector(".mgr-ta").dataset.val || "",
   })).filter(t => t.pavadinimas);
+  const whObj = {
+    ijungta: document.getElementById("mgrWhOn").checked,
+    pradzia: document.getElementById("mgrWhStart").value.trim(),
+    pabaiga: document.getElementById("mgrWhEnd").value.trim(),
+  };
+  const cashRoundVal = document.getElementById("mgrCashRound").checked;
   try {
-    const cashRoundVal = document.getElementById("mgrCashRound").checked;
+    localStorage.setItem("mi_mgr_work_hours", JSON.stringify(whObj));
+    localStorage.setItem("mi_mgr_cash_rounding", cashRoundVal ? "1" : "0");
+  } catch {}
+  try {
     await svcCall("/api/personalas/nustatymai", "POST", {
       pin: waiterPin,
-      work_hours: {
-        ijungta: document.getElementById("mgrWhOn").checked,
-        pradzia: document.getElementById("mgrWhStart").value.trim(),
-        pabaiga: document.getElementById("mgrWhEnd").value.trim(),
-      },
+      work_hours: whObj,
       cash_rounding: cashRoundVal,
       staff,
       tables
     });
-    if (waiterState) waiterState.cash_rounding = cashRoundVal;
+    if (waiterState) {
+      waiterState.work_hours = whObj;
+      waiterState.cash_rounding = cashRoundVal;
+    }
     closeMgrModal();
     toast("💾 Nustatymai išsaugoti");
     await loadTablesState(false);
-  } catch (e) { toast("⚠️ " + e.message, true); }
+  } catch (e) {
+    if (waiterState) {
+      waiterState.work_hours = whObj;
+      waiterState.cash_rounding = cashRoundVal;
+    }
+    toast("⚠️ Išsaugota lokaliai, bet serveris nepasiekiamas: " + e.message, true);
+  }
 }
 
-if (localStorage.getItem("mi_menu_synced") === "1" && menu.length) {
-  document.querySelectorAll(".btn-sync-prog").forEach(b => b.style.display = "none");
-}
 if (waiterPin) {
   document.getElementById("lockCornerRow").style.display = "flex";
   loadTablesState(false);
