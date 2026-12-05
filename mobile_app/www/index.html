@@ -1086,6 +1086,7 @@ function applyStoreMode(isStore) {
   const mgrBtn = document.getElementById("btnMgrAdminPos");
   if (mgrBtn && _isStoreMode) mgrBtn.style.display = "none";
   if (_isStoreMode) {
+    _setAuthUiLocked(false);
     if (posSubTab !== "products") setPosSubTab("products");
     const activeV = document.querySelector(".view.active");
     if (!activeV || activeV.id === "view-tables" || activeV.id === "view-kds") {
@@ -1095,6 +1096,8 @@ function applyStoreMode(isStore) {
       if (posBtn) posBtn.classList.add("active");
       document.getElementById("view-pos")?.classList.add("active");
     }
+  } else if (!waiterPin) {
+    _setAuthUiLocked(true);
   }
 }
 
@@ -1103,13 +1106,18 @@ async function checkConnections(notify=false) {
   const pill = document.getElementById("statusPill");
   let ch = "off";
   let detectedStore = null;
+  const origUrl = cleanUrl(location.origin);
+  if (origUrl && !origUrl.includes("onrender.com")) {
+    const o = await checkEndpoint(origUrl, 1200);
+    if (o.ok && o.storeMode !== null) detectedStore = o.storeMode;
+  }
   if (cfg.mode !== "lan") {
     const c = await checkEndpoint(_effectiveCloudUrl(), 6000);
-    if (c.ok) { ch = "cloud"; if (c.storeMode !== null) detectedStore = c.storeMode; }
+    if (c.ok) { ch = "cloud"; if (detectedStore === null && c.storeMode !== null) detectedStore = c.storeMode; }
   }
   if (ch === "off" && cfg.mode !== "cloud") {
     const l = await checkEndpoint(cfg.lanUrl, 2000);
-    if (l.ok) { ch = "lan"; if (l.storeMode !== null) detectedStore = l.storeMode; }
+    if (l.ok) { ch = "lan"; if (detectedStore === null && l.storeMode !== null) detectedStore = l.storeMode; }
   }
   if (detectedStore === null && cfg.mode !== "cloud") {
     const l2 = await checkEndpoint(cfg.lanUrl, 1500);
