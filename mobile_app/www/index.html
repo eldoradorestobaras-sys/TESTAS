@@ -987,7 +987,7 @@ const DEFAULT_MENU = [
 
 const defaultLan = (location.protocol === "http:" && location.hostname && location.hostname !== "localhost")
   ? location.origin
-  : (location.hostname === "127.0.0.1" ? "http://127.0.0.1:8088" : "http://192.168.0.102:8088");
+  : (location.hostname === "127.0.0.1" ? "http://127.0.0.1:8088" : "http://192.168.0.103:8088");
 
 let cfg = JSON.parse(localStorage.getItem("mi_app_cfg") || "null") || {
   mode: "auto",
@@ -1107,7 +1107,7 @@ async function checkConnections(notify=false) {
   let ch = "off";
   let detectedStore = null;
   const origUrl = cleanUrl(location.origin);
-  if (origUrl && !origUrl.includes("onrender.com")) {
+  if (origUrl && !origUrl.includes("onrender.com") && !origUrl.includes("://localhost")) {
     const o = await checkEndpoint(origUrl, 1200);
     if (o.ok && o.storeMode !== null) detectedStore = o.storeMode;
   }
@@ -2512,7 +2512,7 @@ async function syncRemoteData(notify=false) {
   const cloud = _effectiveCloudUrl(), lan = cleanUrl(cfg.lanUrl);
   const orig = cleanUrl(location.origin);
   const urls = [];
-  if (orig && !orig.includes("onrender.com")) urls.push(orig);
+  if (orig && !orig.includes("onrender.com") && !orig.includes("://localhost")) urls.push(orig);
   if (cfg.mode !== "cloud" && lan && !urls.includes(lan)) urls.push(lan);
   if (cfg.mode !== "lan" && cloud && !urls.includes(cloud)) urls.push(cloud);
   let gotMenu = false;
